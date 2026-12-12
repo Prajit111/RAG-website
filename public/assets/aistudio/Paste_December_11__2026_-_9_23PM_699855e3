@@ -1,0 +1,708 @@
+Below is a complete project template for building a RAG assistant on a **messy, real dataset** — using university course PDFs as the running example (scanned pages, inconsistent headers, tables, multi-column layouts). Everything here is designed to be adapted to your own ugly corpus: contracts, Notion exports, support tickets, or internal wikis.
+
+---
+
+## 1. Project template: directory structure
+
+```
+rag-messy-docs/
+├── README.md
+├── DECISIONS.md                     # RAG vs fine-tuning, chunking, vector DB rationale
+├── docker-compose.yml               # pgvector + app (optional)
+├── .env.example
+├── pyproject.toml
+│
+├── src/
+│   ├── config.py                    # Settings, thresholds, model names
+│   ├── ingestion/
+│   │   ├── loaders.py               # PDF, DOCX, HTML, Notion export loaders
+│   │   ├── clean.py                 # OCR artifacts, header/footer removal, de-hyphenation
+│   │   └── chunk.py                 # Structure-aware + sliding-window chunking
+│   ├── embedding/
+│   │   └── embedder.py              # Embedding model wrapper + batch processing
+│   ├── vectorstore/
+│   │   ├── schema.py                # documents / chunks tables (pgvector) or Chroma collections
+│   │   └── store.py                 # upsert, similarity search, metadata filtering
+│   ├── retrieval/
+│   │   ├── retriever.py             # Query embedding → search → rerank → threshold gate
+│   │   └── reranker.py              # Cross-encoder reranking (optional but recommended)
+│   ├── generation/
+│   │   ├── prompts.py               # Grounded answer prompt + "I don't know" instruction
+│   │   └── generator.py             # LLM call with citations, structured output
+│   ├── fallback/
+│   │   └── gate.py                  # Relevance-score gate → "I don't know" decision
+│   ├── evaluation/
+│   │   ├── ragas_eval.py            # Faithfulness, context precision/recall, answer relevancy
+│   │   └── idk_tracker.py           # Log & count "I don't know" occurrences
+│   └── app/
+│       ├── streamlit_app.py         # UI: chat, citations, fallback display, debug panel
+│       └── components.py            # Citation card, confidence badge, source viewer
+│
+├── data/
+│   ├── raw/                         # Your messy PDFs live here
+│   ├── processed/                   # Cleaned text, chunk manifests
+│   └── eval/
+│       └── golden_set.jsonl         # Questions + approved answers + ground-truth sources
+│
+├── scripts/
+│   ├── ingest.py                    # One-shot ingestion pipeline
+│   ├── evaluate.py                  # Runs RAGAS + IDK-rate report
+│   └── seed_eval.py                 # Bootstrap a golden set with LLM assistance
+│
+└── tests/
+    ├── test_chunking.py
+    ├── test_retrieval.py
+    └── test_fallback.py
+```
+
+---
+
+## 2. Tech stack & why (decision summary)
+
+| Layer | Choice | Why for a messy real dataset |
+|---|---|---|
+| **Orchestration** | LangChain (LCEL) | Mature loaders for PDF/DOCX/HTML; easy to swap components. |
+| **Vector store** | **Chroma** (dev) → **pgvector** (prod) | Chroma: zero-ops local prototyping. pgvector: you likely already have Postgres; joins metadata in one place; sub-4 ms latency in benchmarks. Chroma fine to ~100 k vectors; pgvector good to a few million. |
+| **Embedding** | `BAAI/bge-small-en-v1.5` (local) or `text-embedding-3-small` (API) | Local keeps cost zero during iteration; API model for final quality. |
+| **Reranker** | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Cheap second-stage filter dramatically reduces “almost relevant” chunks reaching the LLM. |
+| **LLM** | GPT-4o-mini / Claude Haiku / local Llama 3 | Temperature 0.0–0.2. Grounded prompt forces citations and permits “I don't know.” |
+| **Evaluation** | **RAGAS** + custom IDK tracker | RAGAS gives faithfulness, context precision/recall, answer relevancy. IDK tracker measures fallback rate. |
+| **UI** | **Streamlit** | Fastest path to a working chat UI with expandable citations, source preview, and debug side-panel. |
+
+> **Production swap:** replace Streamlit with FastAPI + React/Next.js if you need auth, multi-user sessions, and streaming over WebSockets.
+
+---
+
+## 3. Code: the pipeline
+
+### 3.1 Configuration (`src/config.py`)
+
+```python
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    # Ingestion
+    CHUNK_SIZE: int = 700
+    CHUNK_OVERLAP: int = 120
+    MIN_CHUNK_CHARS: int = 80
+
+    # Retrieval
+    TOP_K_RETRIEVE: int = 12          # candidates before rerank
+    TOP_K_FINAL: int = 5              # chunks sent to LLM
+    SIMILARITY_THRESHOLD: float = 0.72  # below → "I don't know"
+    RERANK_SCORE_THRESHOLD: float = 0.35
+
+    # Generation
+    LLM_MODEL: str = "gpt-4o-mini"
+    TEMPERATURE: float = 0.1
+
+    # Vector store
+    VECTOR_BACKEND: str = "chroma"    # "chroma" | "pgvector"
+    CHROMA_PATH: str = "./chroma_db"
+    PGVECTOR_DSN: str = "postgresql://user:pass@localhost:5432/ragdb"
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+```
+
+---
+
+### 3.2 Ingestion: loading and cleaning messy PDFs (`src/ingestion/`)
+
+```python
+# loaders.py
+from pathlib import Path
+from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader, TextLoader
+from langchain_core.documents import Document
+
+def load_documents(raw_dir: Path) -> list[Document]:
+    docs = []
+    for path in raw_dir.rglob("*"):
+        if path.suffix.lower() == ".pdf":
+            loader = PyPDFLoader(str(path))
+        elif path.suffix.lower() == ".docx":
+            loader = Docx2txtLoader(str(path))
+        elif path.suffix.lower() in {".txt", ".md"}:
+            loader = TextLoader(str(path), encoding="utf-8")
+        else:
+            continue
+        for doc in loader.load():
+            doc.metadata.update({
+                "source_file": path.name,
+                "source_path": str(path),
+                "file_type": path.suffix.lower(),
+            })
+            docs.append(doc)
+    return docs
+
+
+# clean.py
+import re
+
+def clean_page(text: str) -> str:
+    """Remove common PDF artifacts while preserving structure markers."""
+    # De-hyphenate line breaks: "informa-\ntion" → "information"
+    text = re.sub(r"-\n(?=[a-z])", "", text)
+    # Collapse excessive whitespace but keep paragraph breaks
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    # Remove repeated running headers/footers (simple heuristic: short lines)
+    lines = text.split("\n")
+    cleaned = []
+    for line in lines:
+        stripped = line.strip()
+        if len(stripped) < 8 and stripped.isupper():
+            continue          # likely a header/footer artifact
+        cleaned.append(line)
+    return "\n".join(cleaned).strip()
+```
+
+> **Messy-data note:** If your PDFs are scanned, insert an OCR step (`pytesseract` or `docling`) before `clean_page`. If tables matter, extract them separately with `pdfplumber` and store each table as its own chunk with `content_type="table"`.
+
+---
+
+### 3.3 Chunking: structure-aware + sliding window (`src/ingestion/chunk.py`)
+
+Chunking is **semi-permanent** — changing it later means re-embedding the entire corpus. The strategy below balances structure (headers, page breaks) with overlap for retrieval.
+
+```python
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+from src.config import settings
+
+def chunk_documents(docs: list[Document]) -> list[Document]:
+    # Structure-aware separators: try section breaks before falling back to sentences
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=settings.CHUNK_SIZE,
+        chunk_overlap=settings.CHUNK_OVERLAP,
+        separators=["\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""],
+        length_function=len,
+        keep_separator="start",
+    )
+
+    chunks: list[Document] = []
+    for doc in docs:
+        page_chunks = splitter.split_documents([doc])
+        for i, chunk in enumerate(page_chunks):
+            text = chunk.page_content.strip()
+            if len(text) < settings.MIN_CHUNK_CHARS:
+                continue
+            chunk.metadata.update({
+                "chunk_index": i,
+                "page": doc.metadata.get("page", None),
+                "section_guess": _guess_section(chunk.page_content),
+                "token_count": len(text) // 4,   # rough token estimate
+            })
+            chunks.append(chunk)
+    return chunks
+
+
+def _guess_section(text: str) -> str:
+    """Extract a lightweight section title from the first line if it looks like a heading."""
+    first_line = text.split("\n")[0].strip()
+    if 3 < len(first_line) < 120 and (first_line.istitle() or first_line.isupper()):
+        return first_line
+    return ""
+```
+
+**Chunking decision table (write this in `DECISIONS.md`):**
+
+| Data type | Strategy | Why |
+|---|---|---|
+| Dense lecture slides | 400–600 chars, high overlap (150) | Slides are fragmented; overlap preserves context across bullet boundaries. |
+| Textbook chapters | 800–1000 chars, structure separators | Headers carry meaning; splitting on `##` keeps sections intact. |
+| Tables | One table = one chunk, keep markdown/CSV | Tables lose meaning when split mid-row. |
+| Contracts / legal | 600 chars, section-title metadata | Clause-level retrieval; section title in metadata helps filtering. |
+
+---
+
+### 3.4 Vector store (`src/vectorstore/`)
+
+#### Option A — Chroma (prototyping)
+
+```python
+# store.py (Chroma path)
+from langchain_chroma import Chroma
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from src.config import settings
+
+def get_vectorstore():
+    embeddings = HuggingFaceEmbeddings(
+        model_name="BAAI/bge-small-en-v1.5",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+    return Chroma(
+        persist_directory=settings.CHROMA_PATH,
+        embedding_function=embeddings,
+        collection_name="course_docs",
+    )
+```
+
+#### Option B — pgvector (production schema)
+
+```sql
+-- schema.sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE source_documents (
+    id          SERIAL PRIMARY KEY,
+    title       TEXT NOT NULL,
+    source_url  TEXT,
+    doc_type    TEXT,
+    ingested_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE document_chunks (
+    id           SERIAL PRIMARY KEY,
+    document_id  INTEGER REFERENCES source_documents(id) ON DELETE CASCADE,
+    chunk_index  INTEGER NOT NULL,
+    content      TEXT NOT NULL,
+    embedding    vector(1536),
+    token_count  INTEGER,
+    section_title TEXT,
+    page_number  INTEGER,
+    UNIQUE (document_id, chunk_index)
+);
+
+-- Vector index (HNSW for sub-10ms queries)
+CREATE INDEX ON document_chunks
+USING hnsw (embedding vector_cosine_ops);
+```
+
+This two-table design gives you **flexible retrieval**, **source tracking for citations**, and **efficient updates** — replace a document by deleting its chunks and re-ingesting.
+
+---
+
+### 3.5 Retrieval with fallback gate (`src/retrieval/retriever.py`)
+
+The retriever is where hallucination prevention actually happens. **Retrieval quality directly determines generation quality** — if the retriever misses relevant chunks, the LLM will fabricate.
+
+```python
+from dataclasses import dataclass
+from langchain_core.documents import Document
+from src.config import settings
+from src.vectorstore.store import get_vectorstore
+
+@dataclass
+class RetrievalResult:
+    chunks: list[Document]
+    top_score: float
+    should_abstain: bool
+    reason: str
+
+def retrieve(question: str) -> RetrievalResult:
+    vs = get_vectorstore()
+
+    # Stage 1: broad recall
+    candidates = vs.similarity_search_with_relevance_scores(
+        question, k=settings.TOP_K_RETRIEVE
+    )
+
+    if not candidates:
+        return RetrievalResult([], 0.0, True, "no_results")
+
+    # Stage 2: optional rerank (cross-encoder)
+    # If reranker installed: candidates = rerank(question, candidates)
+
+    # Stage 3: threshold gate
+    filtered = [
+        (doc, score) for doc, score in candidates
+        if score >= settings.SIMILARITY_THRESHOLD
+    ]
+
+    if not filtered:
+        top_score = candidates[0][1] if candidates else 0.0
+        return RetrievalResult(
+            chunks=[],
+            top_score=top_score,
+            should_abstain=True,
+            reason=f"below_threshold (top={top_score:.3f})",
+        )
+
+    # Take top-K final chunks (already sorted by score)
+    final_chunks = [doc for doc, _ in filtered[: settings.TOP_K_FINAL]]
+    top_score = filtered[0][1]
+
+    return RetrievalResult(
+        chunks=final_chunks,
+        top_score=top_score,
+        should_abstain=False,
+        reason="ok",
+    )
+```
+
+**Fallback logic in plain English** (for `DECISIONS.md`):
+
+> If the best retrieved chunk scores **< 0.72** cosine similarity, the system returns a controlled “I don't know” response instead of letting the LLM “try anyway”. Threshold calibration matters: too high → excessive abstention; too low → irrelevant context still reaches the model. Start at 0.72, log every gate decision, and adjust based on the IDK rate and user feedback.
+
+---
+
+### 3.6 Generation with citations (`src/generation/`)
+
+```python
+# prompts.py
+SYSTEM_PROMPT = """You are a course-material assistant. Answer the user's question
+USING ONLY the provided context chunks. Every factual claim must cite its source
+using [Source N] notation.
+
+If the context does NOT contain enough information to answer, respond EXACTLY:
+"I don't know based on the available course materials."
+
+Do not use outside knowledge. Do not guess."""
+
+USER_TEMPLATE = """Context chunks:
+{context}
+
+Question: {question}
+
+Answer with citations:"""
+```
+
+```python
+# generator.py
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from src.config import settings
+from src.generation.prompts import SYSTEM_PROMPT, USER_TEMPLATE
+
+llm = ChatOpenAI(model=settings.LLM_MODEL, temperature=settings.TEMPERATURE)
+
+prompt = ChatPromptTemplate.from_messages([
+    ("system", SYSTEM_PROMPT),
+    ("human", USER_TEMPLATE),
+])
+
+chain = prompt | llm | StrOutputParser()
+
+def format_context(chunks) -> str:
+    lines = []
+    for i, chunk in enumerate(chunks, 1):
+        meta = chunk.metadata
+        source_label = f"{meta.get('source_file', 'unknown')}"
+        if meta.get("page"):
+            source_label += f", p.{meta['page']}"
+        lines.append(f"[Source {i}] ({source_label})\n{chunk.page_content}")
+    return "\n\n---\n\n".join(lines)
+
+def generate_answer(question: str, chunks) -> str:
+    context = format_context(chunks)
+    return chain.invoke({"context": context, "question": question})
+```
+
+---
+
+### 3.7 “I don't know” tracker (`src/evaluation/idk_tracker.py`)
+
+This is your **differentiator metric**. Log every query, the gate decision, the top score, and whether the user later flagged the answer as wrong.
+
+```python
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+LOG_PATH = Path("data/eval/idk_log.jsonl")
+
+def log_query(
+    question: str,
+    should_abstain: bool,
+    top_score: float,
+    reason: str,
+    answer: str = "",
+    user_feedback: str | None = None,
+):
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "question": question,
+        "abstained": should_abstain,
+        "top_score": round(top_score, 4),
+        "gate_reason": reason,
+        "answer_preview": answer[:160],
+        "user_feedback": user_feedback,
+    }
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(record) + "\n")
+
+
+def idk_rate(window: int = 200) -> float:
+    """Return the fraction of recent queries that abstained."""
+    if not LOG_PATH.exists():
+        return 0.0
+    lines = LOG_PATH.read_text().strip().splitlines()[-window:]
+    if not lines:
+        return 0.0
+    records = [json.loads(line) for line in lines]
+    return sum(1 for r in records if r["abstained"]) / len(records)
+```
+
+**What to track and report:**
+
+| Metric | Target | Interpretation |
+|---|---|---|
+| **IDK rate** | 8–15 % | Below 5 % → gate too loose (hallucination risk). Above 25 % → gate too strict or chunks too small. |
+| **IDK rate on golden set** | ≤ 20 % | Questions that *should* be answerable from the corpus. |
+| **False-abstention rate** | < 5 % | Queries where a relevant chunk existed but score fell below threshold. |
+| **User override rate** | Monitor | How often users rephrase or say “no, that's wrong.” |
+
+---
+
+### 3.8 RAGAS evaluation (`src/evaluation/ragas_eval.py`)
+
+RAGAS gives you a repeatable scorecard across **faithfulness**, **context precision**, **context recall**, and **answer relevancy**.
+
+```python
+from ragas import evaluate
+from ragas.metrics import (
+    faithfulness,
+    answer_relevancy,
+    context_precision,
+    context_recall,
+)
+from datasets import Dataset
+
+def run_ragas(eval_records: list[dict]):
+    """
+    eval_records: list of {
+        question, answer, contexts (list[str]), ground_truth
+    }
+    """
+    ds = Dataset.from_list(eval_records)
+    result = evaluate(
+        ds,
+        metrics=[
+            faithfulness,
+            answer_relevancy,
+            context_precision,
+            context_recall,
+        ],
+    )
+    return result.to_pandas()
+```
+
+**How to read the RAGAS output for a messy dataset:**
+
+- **Faithfulness < 0.85** → the LLM is adding unsupported claims. Tighten the system prompt, lower temperature, or add a post-completion fact-check step.
+- **Context precision low** → irrelevant chunks are ranking high. Add reranking or increase the similarity threshold.
+- **Context recall low** → relevant chunks are being missed. Reduce chunk size (try 256–512) to improve granularity or increase `TOP_K_RETRIEVE`.
+
+---
+
+## 4. UI/UX design
+
+### 4.1 Screen layout (Streamlit)
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Course Materials Assistant          [⚙️ Settings] [📊 IDK] │
+├──────────────────────────────────────┬──────────────────────┤
+│  CHAT                                │  SOURCE PANEL        │
+│                                      │                      │
+│  User: What is the deadline for     │  [No sources yet]    │
+│  the final project?                  │                      │
+│                                      │                      │
+│  Assistant: According to the        │                      │
+│  syllabus, the final project is     │                      │
+│  due on **May 12** [Source 1].      │                      │
+│                                      │                      │
+│  ┌─ Sources ──────────────────────┐ │                      │
+│  │ [1] syllabus.pdf · p.3         │ │                      │
+│  │     “Final project due May 12” │ │                      │
+│  │     [View full context ▾]      │ │                      │
+│  └────────────────────────────────┘ │                      │
+│                                      │                      │
+│  ┌─ I don't know ─────────────────┐ │                      │
+│  │ I couldn't find reliable       │ │                      │
+│  │ information in the available   │ │                      │
+│  │ materials. Try rephrasing or   │ │                      │
+│  │ check the source list.         │ │                      │
+│  └────────────────────────────────┘ │                      │
+│                                      │                      │
+│  [ Ask a follow-up... ]    [Send]   │                      │
+└──────────────────────────────────────┴──────────────────────┘
+```
+
+### 4.2 UI principles for trustworthy RAG
+
+| Principle | Implementation | Why it matters |
+|---|---|---|
+| **Citations are first-class** | Each answer renders inline `[Source N]` badges that expand to show the exact chunk, file name, and page. | Current designs often treat references as “static decorations” rather than interactive verification elements. Interactive citations encourage active verification. |
+| **Always-visible source panel** | Side panel lists all retrieved chunks used for the current answer, even if not every chunk is cited. | Users can see *what the model saw*, not just what it chose to cite. |
+| **Abstention is a first-class UI state** | The “I don't know” response gets a distinct visual treatment (neutral card, not an error), with a clear explanation: “No chunks passed the relevance threshold (top score: 0.41).” | Abstention should feel intentional and trustworthy, not like a failure. |
+| **Confidence badge** | Show a small badge: 🟢 High (score > 0.85), 🟡 Medium (0.72–0.85), ⚪ Abstained. | Gives users a quick signal without forcing them to interpret raw scores. |
+| **Debug / trace panel** | A collapsible “Pipeline trace” shows: query rewrite (if any), retrieved scores, chunks dropped by threshold, reranker scores. | Critical for debugging bad answers and for building trust with power users. |
+| **Feedback capture** | 👍 / 👎 buttons per answer; 👎 optionally asks “Was this a hallucination, an irrelevant source, or a retrieval miss?” | Feeds the IDK tracker and the golden-set refinement loop. |
+
+### 4.3 Streamlit implementation sketch (`src/app/streamlit_app.py`)
+
+```python
+import streamlit as st
+from src.retrieval.retriever import retrieve
+from src.generation.generator import generate_answer
+from src.evaluation.idk_tracker import log_query, idk_rate
+
+st.set_page_config(layout="wide", page_title="Course RAG")
+
+# Sidebar: system health
+with st.sidebar:
+    st.metric("Recent IDK rate", f"{idk_rate() * 100:.1f}%")
+    st.caption("Abstention rate over last 200 queries")
+
+col_chat, col_sources = st.columns([2, 1])
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# Render chat history
+with col_chat:
+    for msg in st.session_state.messages:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
+            if msg.get("citations"):
+                with st.expander(f"Sources ({len(msg['citations'])})"):
+                    for i, cite in enumerate(msg["citations"], 1):
+                        st.markdown(f"**[{i}] {cite['file']}** — p.{cite['page']}")
+                        st.caption(cite["preview"])
+
+    question = st.chat_input("Ask about the course materials…")
+
+if question:
+    st.session_state.messages.append({"role": "user", "content": question})
+
+    result = retrieve(question)
+
+    if result.should_abstain:
+        answer = (
+            "I don't know based on the available course materials. "
+            f"(Top retrieval score: {result.top_score:.2f}; {result.reason})"
+        )
+        citations = []
+    else:
+        answer = generate_answer(question, result.chunks)
+        citations = [
+            {
+                "file": c.metadata.get("source_file", "unknown"),
+                "page": c.metadata.get("page", "—"),
+                "preview": c.page_content[:220],
+            }
+            for c in result.chunks
+        ]
+
+    log_query(question, result.should_abstain, result.top_score, result.reason, answer)
+
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": answer,
+        "citations": citations,
+    })
+    st.rerun()
+
+# Source panel (right column)
+with col_sources:
+    st.subheader("Source panel")
+    last = st.session_state.messages[-1] if st.session_state.messages else None
+    if last and last["role"] == "assistant" and last.get("citations"):
+        for i, cite in enumerate(last["citations"], 1):
+            with st.expander(f"[{i}] {cite['file']}"):
+                st.caption(f"Page {cite['page']}")
+                st.text(cite["preview"])
+    else:
+        st.info("Sources will appear here after an answer.")
+```
+
+---
+
+## 5. `DECISIONS.md` — the write-up that differentiates the project
+
+This file is as important as the code. It demonstrates that you made **deliberate engineering choices**, not just followed a tutorial.
+
+### 5.1 Why RAG over fine-tuning
+
+| Dimension | RAG | Fine-tuning | Verdict for this project |
+|---|---|---|---|
+| **Knowledge freshness** | Update the index → immediate | Re-train → hours/days, risk of forgetting | **RAG wins.** Course PDFs change every semester. |
+| **Provenance** | Every answer cites a chunk | No native citation mechanism | **RAG wins.** Trust requires “show me the page.” |
+| **Behavioral control** | Prompt-level | Parameter-level, more stable | Fine-tuning is stronger when stable behavior dominates. Not our primary need. |
+| **Cost** | Embedding + retrieval + per-token LLM | Training compute + hosting | RAG has near-zero fixed cost; fine-tuning has high setup cost. |
+| **Hallucination control** | Retrieval gate + grounded prompt + citations | Cannot guarantee grounding | **RAG wins.** The “I don't know” gate is native to RAG. |
+
+**Conclusion:** RAG is the correct architecture when **knowledge freshness and provenance dominate**. Fine-tuning would be appropriate only if we needed a very specific answer style or a distilled small model — and even then, a **hybrid** (RAG + light fine-tuning for format) would outperform either alone in high-risk settings.
+
+### 5.2 Why this chunking strategy
+
+- **Structure-aware separators** (`\n##`, `\n###`, `\n\n`) before sentence boundaries → preserves section context in lecture notes and textbooks.
+- **Sliding-window overlap (120 chars)** → mitigates boundary loss when a key sentence spans two chunks.
+- **Table-as-chunk** → tables lose meaning when split; one table = one retrievable unit.
+- **MIN_CHUNK_CHARS = 80** → discards fragments that are too short to carry meaning (common in messy PDFs).
+
+### 5.3 Why Chroma for prototyping, pgvector for production
+
+- **Chroma**: zero infrastructure, file-persistent, ideal for the first 1–2 weeks of iteration. Suitable for thousands to hundreds of thousands of vectors.
+- **pgvector**: you likely already run Postgres; one database for metadata + vectors; sub-4 ms latency in benchmarks. Works well to ~5 million vectors; beyond that, consider Qdrant or Milvus.
+- **Key finding from production benchmarks:** “No universal winner — each database excels in different dimensions”. Choose based on your operational constraints, not on a single latency number.
+
+### 5.4 Threshold calibration and IDK tracking
+
+| Decision | Value | Rationale |
+|---|---|---|
+| `SIMILARITY_THRESHOLD` | 0.72 | Starting point based on RAG fallback literature. Calibrated against the golden set: if false-abstention > 5 %, lower to 0.68; if hallucination rate rises, raise to 0.76. |
+| `TOP_K_RETRIEVE` | 12 | Broad recall before rerank; reranker cuts to 5. |
+| `TOP_K_FINAL` | 5 | Balances context window cost with coverage; enough for multi-part questions without “needle in a haystack” dilution. |
+| **IDK target** | 8–15 % | Meaningful abstention without frustrating users. |
+
+---
+
+## 6. Evaluation & “I don't know” tracking: the feedback loop
+
+```
+Golden set (questions + approved answers + ground-truth chunk IDs)
+        │
+        ▼
+   RAG pipeline ──► RAGAS scores (faithfulness, precision, recall, relevancy)
+        │
+        ▼
+   IDK log ──► IDK rate, false-abstention rate
+        │
+        ▼
+   User feedback (👍/👎) ──► manual review of worst cases
+        │
+        ▼
+   Adjust: chunk size, threshold, prompt, retrieval K
+```
+
+**Golden set bootstrap (`scripts/seed_eval.py`):** Use the LLM to generate 50–100 Q&A pairs from your chunks, then have a human correct 20 of them. This is faster than writing from scratch and still gives you a reliable evaluation anchor.
+
+**Report template (for your README):**
+
+```
+Evaluation snapshot — [date]
+─────────────────────────────
+Golden set size:           84 questions
+RAGAS faithfulness:        0.91
+RAGAS context precision:   0.78
+RAGAS context recall:      0.83
+RAGAS answer relevancy:    0.88
+IDK rate (golden set):     11.9 %
+False-abstention rate:      3.6 %
+```
+
+---
+
+## 7. Phased implementation plan
+
+| Phase | Timebox | Deliverable | Exit criterion |
+|---|---|---|---|
+| **0 — Data audit** | 1 day | Inventory of file types, page counts, OCR needs, table density. | You know which loaders and cleaners you need. |
+| **1 — Ingestion + chunking** | 2 days | `ingest.py` runs end-to-end; chunks stored in Chroma. | You can manually retrieve plausible chunks for 10 sample questions. |
+| **2 — Retrieval + fallback** | 1 day | Threshold gate + IDK tracker working. | IDK rate on 20 “unanswerable” questions > 80 %. |
+| **3 — Generation + citations** | 1 day | LLM answers with `[Source N]` and source panel. | Every factual claim in 10 test answers has a visible citation. |
+| **4 — Evaluation** | 2 days | Golden set (50+ Qs), RAGAS report, first threshold calibration. | RAGAS faithfulness ≥ 0.85; IDK rate documented. |
+| **5 — UI polish** | 1–2 days | Streamlit app with citation cards, confidence badge, feedback buttons. | A non-technical user can verify an answer in < 10 seconds. |
+| **6 — Write-up** | 1 day | `DECISIONS.md` + README with evaluation snapshot. | A reviewer can understand *why* every choice was made. |
+
+---
+
+This template gives you a **working RAG system on a genuinely messy dataset**, a **UI designed for trust rather than demo aesthetics**, and — most importantly — a **written record of why RAG was the right call, how chunking was chosen, and how often the system honestly says “I don't know.”** The decision log and IDK tracker are what separate this from a generic “chat with your PDFs” tutorial.

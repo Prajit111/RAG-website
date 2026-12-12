@@ -1,0 +1,6 @@
+{
+  "name": "CourseLens RAG",
+  "description": "Trustworthy RAG assistant and evaluation workbench for messy course PDFs, tables, and scanned notes with interactive citations and relevance-gate abstention.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
